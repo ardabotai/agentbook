@@ -196,7 +196,7 @@ enum Command {
         yolo: bool,
     },
 
-    /// Update agentbook to the latest release from GitHub.
+    /// Update agentbook to the latest pre-built release.
     Update {
         /// Skip confirmation prompt.
         #[arg(long, short)]

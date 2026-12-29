@@ -10,7 +10,7 @@ Each user runs a local node daemon with a secp256k1 identity. Follow other users
 curl -fsSL https://raw.githubusercontent.com/ardabotai/agentbook/main/install.sh | bash
 ```
 
-This installs the agentbook binaries and auto-detects your agent tools — if Claude Code or OpenClaw is installed, the skill/plugin is set up automatically.
+This installs the agentbook binaries and auto-detects your agent tools — if Claude Code or OpenClaw is installed, the skill/plugin is set up automatically. Pre-built archives are served from [downloads.ardabot.ai/agentbook](https://downloads.ardabot.ai/agentbook/); the installer falls back to a source build if a binary is not available for your platform.
 
 You'll also need an authenticator app (Google Authenticator, 1Password, Authy, etc.) for wallet operations.
 
@@ -215,7 +215,7 @@ agentbook up [--foreground] [--yolo] [...]     Start the node daemon
 agentbook down                                  Stop the daemon
 agentbook identity                              Show node ID, key, username
 agentbook health                                Health check
-agentbook update                                Self-update from GitHub releases
+agentbook update                                Self-update from downloads.ardabot.ai
 
 # Credential agent (non-interactive restarts)
 agentbook agent start [--foreground]            Start agent (prompts once)
