@@ -3,7 +3,8 @@ set -euo pipefail
 
 CARGO_BIN="$HOME/.cargo/bin"
 REPO="ardabotai/agentbook"
-INSTALL_DIR="$CARGO_BIN"
+INSTALL_DIR="${AGENTBOOK_INSTALL_DIR:-$CARGO_BIN}"
+DOWNLOAD_BASE="${AGENTBOOK_DOWNLOAD_BASE:-https://downloads.ardabot.ai/agentbook}"
 
 # ── Ensure ~/.cargo/bin is on PATH (for this session and future shells) ──
 
@@ -75,27 +76,72 @@ detect_target() {
   esac
 }
 
-# ── Try downloading pre-built binaries from GitHub Releases ──
+# ── SHA-256 helper (GNU sha256sum, macOS shasum, or openssl) ──
+
+file_sha256() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$file" | awk '{print $NF}'
+  else
+    return 1
+  fi
+}
+
+# Look up a filename in sha256sum-format checksums.txt.
+lookup_checksum() {
+  local checksums="$1"
+  local name="$2"
+  printf '%s\n' "$checksums" | awk -v f="$name" '
+    $1 ~ /^[0-9a-fA-F]{64}$/ {
+      n = $2
+      sub(/^\*/, "", n)
+      if (n == f) { print $1; exit }
+    }
+  '
+}
+
+# ── Try downloading pre-built binaries from downloads.ardabot.ai ──
 
 try_download_binary() {
   local target="$1"
-  local tmp_dir
+  local tmp_dir checksums archive expected actual
 
-  # Resolve latest tag via GitHub API
-  local tag
-  tag="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null \
-    | grep '"tag_name"' | head -1 | sed 's/.*: *"\(.*\)".*/\1/')" || return 1
-  [ -n "$tag" ] || return 1
+  checksums="$(curl -fsSL "${DOWNLOAD_BASE}/checksums.txt" 2>/dev/null)" || return 1
+  [ -n "$checksums" ] || return 1
 
-  local archive="agentbook-${tag}-${target}.tar.gz"
-  local url="https://github.com/${REPO}/releases/download/${tag}/${archive}"
+  # Stable "latest" URL; fall back to the highest versioned archive for this target.
+  archive="agentbook-${target}.tar.gz"
+  expected="$(lookup_checksum "$checksums" "$archive")"
+  if [ -z "$expected" ]; then
+    local version
+    version="$(printf '%s\n' "$checksums" \
+      | sed -n 's/.*agentbook-v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)-.*/\1/p' \
+      | sort -t. -k1,1n -k2,2n -k3,3n \
+      | tail -1)" || true
+    [ -n "$version" ] || return 1
+    archive="agentbook-v${version}-${target}.tar.gz"
+    expected="$(lookup_checksum "$checksums" "$archive")"
+  fi
+  [ -n "$expected" ] || return 1
 
   tmp_dir="$(mktemp -d)"
   trap "rm -rf '$tmp_dir'" RETURN
 
   echo "→ Downloading pre-built binaries for ${target}..."
 
-  if ! curl -fSL --retry 3 --retry-delay 2 -o "${tmp_dir}/${archive}" "$url" 2>/dev/null; then
+  if ! curl -fSL --retry 3 --retry-delay 2 -o "${tmp_dir}/${archive}" \
+    "${DOWNLOAD_BASE}/${archive}" 2>/dev/null; then
+    return 1
+  fi
+
+  actual="$(file_sha256 "${tmp_dir}/${archive}" | tr 'A-F' 'a-f')" || return 1
+  expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
+  if [ "$actual" != "$expected" ]; then
+    echo "  Checksum mismatch for ${archive}" >&2
     return 1
   fi
 

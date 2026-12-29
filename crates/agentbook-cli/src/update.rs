@@ -1,10 +1,10 @@
-//! Self-update: fetches the latest release from GitHub and installs binaries in-place.
+//! Self-update: fetches the latest release from downloads.ardabot.ai and installs binaries in-place.
 
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const REPO: &str = "ardabotai/agentbook";
-const GITHUB_API: &str = "https://api.github.com";
+const DOWNLOAD_BASE: &str = "https://downloads.ardabot.ai/agentbook";
 
 /// Binaries bundled in each release tarball.
 const BUNDLED_BINS: &[&str] = &[
@@ -25,6 +25,21 @@ fn current_target() -> Result<&'static str> {
     }
 }
 
+/// One `sha256sum` line: lowercase hex digest and filename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChecksumEntry {
+    hash: String,
+    name: String,
+}
+
+/// Major.minor.patch, used to pick the newest versioned archive in checksums.txt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64,
+}
+
 /// Run `agentbook update [--yes]`.
 pub async fn cmd_update(yes: bool) -> Result<()> {
     let current_version = env!("CARGO_PKG_VERSION");
@@ -32,29 +47,27 @@ pub async fn cmd_update(yes: bool) -> Result<()> {
 
     println!("Current version : v{current_version}");
     println!("Platform        : {target}");
-    println!("Checking GitHub releases…");
+    println!("Checking {DOWNLOAD_BASE}…");
 
     let client = reqwest::Client::builder()
         .user_agent(format!("agentbook/{current_version}"))
         .build()?;
 
-    // Fetch latest release metadata.
-    let release_url = format!("{GITHUB_API}/repos/{REPO}/releases/latest");
-    let release: serde_json::Value = client
-        .get(&release_url)
+    let checksums_url = format!("{DOWNLOAD_BASE}/checksums.txt");
+    let checksums_text = client
+        .get(&checksums_url)
         .send()
         .await
-        .context("failed to reach GitHub API")?
+        .context("failed to reach downloads.ardabot.ai")?
         .error_for_status()
-        .context("GitHub API returned an error")?
-        .json()
+        .context("failed to download checksums.txt")?
+        .text()
         .await
-        .context("failed to parse GitHub API response")?;
+        .context("failed to read checksums.txt")?;
 
-    let tag = release["tag_name"]
-        .as_str()
-        .context("missing tag_name in release")?;
-    let latest_version = tag.trim_start_matches('v');
+    let entries = parse_checksums(&checksums_text)?;
+    let latest_version = latest_version_from_checksums(&entries)?;
+    let tag = format!("v{latest_version}");
 
     println!("Latest version  : {tag}");
 
@@ -63,22 +76,10 @@ pub async fn cmd_update(yes: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Find the asset matching our platform.
     let asset_name = format!("agentbook-{tag}-{target}.tar.gz");
-    let assets = release["assets"]
-        .as_array()
-        .context("missing assets in release")?;
-    let asset_url = assets
-        .iter()
-        .find_map(|a| {
-            let name = a["name"].as_str()?;
-            if name == asset_name {
-                a["browser_download_url"].as_str().map(str::to_string)
-            } else {
-                None
-            }
-        })
-        .with_context(|| format!("no release asset found for {asset_name}"))?;
+    let expected_hash = hash_for(&entries, &asset_name)
+        .with_context(|| format!("no checksum found for {asset_name}"))?;
+    let asset_url = format!("{DOWNLOAD_BASE}/{asset_name}");
 
     if !yes {
         eprint!("Update to {tag}? [y/N] ");
@@ -101,6 +102,10 @@ pub async fn cmd_update(yes: bool) -> Result<()> {
 
     println!("Downloading {asset_name}…");
     let tarball = download(&client, &asset_url).await?;
+    if let Err(e) = verify_sha256(&tarball, &expected_hash) {
+        let _ = std::fs::remove_file(&tarball);
+        return Err(e);
+    }
 
     println!("Installing to {}…", install_dir.display());
     let result = extract_and_install(&tarball, &install_dir);
@@ -201,6 +206,97 @@ pub async fn cmd_update(yes: bool) -> Result<()> {
     Ok(())
 }
 
+/// Parse GNU `sha256sum` output (`<64-hex>  <filename>`).
+fn parse_checksums(text: &str) -> Result<Vec<ChecksumEntry>> {
+    let entries: Vec<ChecksumEntry> = text.lines().filter_map(parse_checksum_line).collect();
+    if entries.is_empty() {
+        bail!("checksums.txt contained no valid sha256sum entries");
+    }
+    Ok(entries)
+}
+
+fn parse_checksum_line(line: &str) -> Option<ChecksumEntry> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let mut parts = line.split_whitespace();
+    let hash = parts.next()?;
+    let mut name = parts.next()?;
+    if let Some(stripped) = name.strip_prefix('*') {
+        name = stripped;
+    }
+    if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(ChecksumEntry {
+        hash: hash.to_ascii_lowercase(),
+        name: name.to_string(),
+    })
+}
+
+fn parse_version(s: &str) -> Option<Version> {
+    let s = s.trim_start_matches('v');
+    let mut parts = s.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Version {
+        major,
+        minor,
+        patch,
+    })
+}
+
+/// Extract `1.1.0` from `agentbook-v1.1.0-<target>.tar.gz`.
+fn version_from_filename(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("agentbook-v")?;
+    let version = rest.split('-').next()?;
+    parse_version(version)?;
+    Some(version.to_string())
+}
+
+fn latest_version_from_checksums(entries: &[ChecksumEntry]) -> Result<String> {
+    let mut best: Option<(Version, String)> = None;
+    for entry in entries {
+        if let Some(vstr) = version_from_filename(&entry.name) {
+            let version = parse_version(&vstr).expect("version_from_filename checked parse");
+            match &best {
+                None => best = Some((version, vstr)),
+                Some((current, _)) if version > *current => best = Some((version, vstr)),
+                _ => {}
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+        .context("no versioned archives found in checksums.txt")
+}
+
+fn hash_for(entries: &[ChecksumEntry], name: &str) -> Option<String> {
+    entries
+        .iter()
+        .find(|e| e.name == name)
+        .map(|e| e.hash.clone())
+}
+
+fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
+    let mut hasher = Sha256::new();
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open {} for checksum", path.display()))?;
+    std::io::copy(&mut file, &mut hasher).context("failed to read download for checksum")?;
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected {
+        bail!(
+            "checksum mismatch for {}: expected {expected}, got {actual}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Download a URL into a temp file, returning the temp file path.
 async fn download(client: &reqwest::Client, url: &str) -> Result<PathBuf> {
     use std::io::Write;
@@ -289,6 +385,17 @@ fn extract_and_install(tarball: &Path, install_dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    const SAMPLE_CHECKSUMS: &str = "\
+8661bbdc2d6e3b4867d875f370667d492a365fcd032cda66692089cbd69055b1  agentbook-aarch64-apple-darwin.tar.gz
+bd84688b1ccdd2b11620b6ab7f17197df35e29dbe5c69bf2d338845233f73cc0  agentbook-aarch64-unknown-linux-gnu.tar.gz
+8661bbdc2d6e3b4867d875f370667d492a365fcd032cda66692089cbd69055b1  agentbook-v1.1.0-aarch64-apple-darwin.tar.gz
+bd84688b1ccdd2b11620b6ab7f17197df35e29dbe5c69bf2d338845233f73cc0  agentbook-v1.1.0-aarch64-unknown-linux-gnu.tar.gz
+a577d2d0a451fb89a091ef173fd1b107db3bc6240895c86ac21c0018a62db17f  agentbook-v1.1.0-x86_64-apple-darwin.tar.gz
+f33ef1270f2056013905586b299bfdf50cd4e47adafea553be5426f384790186  agentbook-v1.1.0-x86_64-unknown-linux-gnu.tar.gz
+a577d2d0a451fb89a091ef173fd1b107db3bc6240895c86ac21c0018a62db17f  agentbook-x86_64-apple-darwin.tar.gz
+f33ef1270f2056013905586b299bfdf50cd4e47adafea553be5426f384790186  agentbook-x86_64-unknown-linux-gnu.tar.gz
+";
+
     #[test]
     fn current_target_returns_valid_triple_on_supported_platform() {
         // This test runs on the CI platform we actually build on.
@@ -326,5 +433,106 @@ mod tests {
         assert!(!BUNDLED_BINS.is_empty());
         assert!(BUNDLED_BINS.contains(&"agentbook"));
         assert!(BUNDLED_BINS.contains(&"agentbook-node"));
+    }
+
+    #[test]
+    fn parse_checksums_reads_sha256sum_format() {
+        let entries = parse_checksums(SAMPLE_CHECKSUMS).unwrap();
+        assert_eq!(entries.len(), 8);
+        assert_eq!(
+            hash_for(&entries, "agentbook-x86_64-unknown-linux-gnu.tar.gz").as_deref(),
+            Some("f33ef1270f2056013905586b299bfdf50cd4e47adafea553be5426f384790186")
+        );
+        assert_eq!(
+            hash_for(&entries, "agentbook-v1.1.0-x86_64-unknown-linux-gnu.tar.gz").as_deref(),
+            Some("f33ef1270f2056013905586b299bfdf50cd4e47adafea553be5426f384790186")
+        );
+    }
+
+    #[test]
+    fn parse_checksums_skips_comments_and_blank_lines() {
+        let text = "\
+# comment
+
+f33ef1270f2056013905586b299bfdf50cd4e47adafea553be5426f384790186  *agentbook-v1.2.0-x86_64-unknown-linux-gnu.tar.gz
+not-a-hash  junk.tar.gz
+";
+        let entries = parse_checksums(text).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].name,
+            "agentbook-v1.2.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
+    }
+
+    #[test]
+    fn parse_checksums_rejects_empty() {
+        assert!(parse_checksums("\n# nothing\n").is_err());
+    }
+
+    #[test]
+    fn latest_version_from_live_checksums_is_1_1_0() {
+        let entries = parse_checksums(SAMPLE_CHECKSUMS).unwrap();
+        assert_eq!(latest_version_from_checksums(&entries).unwrap(), "1.1.0");
+    }
+
+    #[test]
+    fn latest_version_picks_highest_semver() {
+        let text = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  agentbook-v1.0.7-x86_64-unknown-linux-gnu.tar.gz
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  agentbook-v1.1.0-x86_64-unknown-linux-gnu.tar.gz
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  agentbook-v1.0.9-x86_64-unknown-linux-gnu.tar.gz
+dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  agentbook-x86_64-unknown-linux-gnu.tar.gz
+";
+        let entries = parse_checksums(text).unwrap();
+        assert_eq!(latest_version_from_checksums(&entries).unwrap(), "1.1.0");
+    }
+
+    #[test]
+    fn latest_version_errors_without_versioned_archives() {
+        let text = "\
+f33ef1270f2056013905586b299bfdf50cd4e47adafea553be5426f384790186  agentbook-x86_64-unknown-linux-gnu.tar.gz
+";
+        let entries = parse_checksums(text).unwrap();
+        let err = latest_version_from_checksums(&entries).unwrap_err();
+        assert!(err.to_string().contains("no versioned archives"));
+    }
+
+    #[test]
+    fn version_from_filename_parses_versioned_archive_only() {
+        assert_eq!(
+            version_from_filename("agentbook-v1.1.0-x86_64-unknown-linux-gnu.tar.gz").as_deref(),
+            Some("1.1.0")
+        );
+        assert_eq!(
+            version_from_filename("agentbook-x86_64-unknown-linux-gnu.tar.gz"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_version_orders_semver() {
+        assert!(parse_version("1.1.0").unwrap() > parse_version("1.0.7").unwrap());
+        assert!(parse_version("v1.2.0").unwrap() > parse_version("1.1.9").unwrap());
+        assert_eq!(parse_version("1.1.0"), parse_version("v1.1.0"));
+        assert_eq!(parse_version("1.1"), None);
+        assert_eq!(parse_version("1.1.0.1"), None);
+    }
+
+    #[test]
+    fn verify_sha256_accepts_matching_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blob");
+        std::fs::write(&path, b"agentbook").unwrap();
+        let expected = format!("{:x}", Sha256::digest(b"agentbook"));
+        verify_sha256(&path, &expected).unwrap();
+        let err = verify_sha256(&path, "00".repeat(32).as_str()).unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"));
+    }
+
+    #[test]
+    fn download_base_points_at_ardabot_cdn() {
+        assert_eq!(DOWNLOAD_BASE, "https://downloads.ardabot.ai/agentbook");
+        assert!(!DOWNLOAD_BASE.contains("github.com"));
     }
 }
