@@ -160,13 +160,6 @@ try_download_binary() {
   return 0
 }
 
-# When sourced (e.g. tests), stop after helper definitions.
-# Require a nonempty BASH_SOURCE filename: `curl | bash` leaves it unset, and
-# `return` is invalid in that case.
-if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
-  return 0
-fi
-
 echo "Installing agentbook..."
 echo ""
 
