@@ -161,7 +161,9 @@ try_download_binary() {
 }
 
 # When sourced (e.g. tests), stop after helper definitions.
-if [ "${BASH_SOURCE[0]:-}" != "$0" ]; then
+# Require a nonempty BASH_SOURCE filename: `curl | bash` leaves it unset, and
+# `return` is invalid in that case.
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
   return 0
 fi
 
